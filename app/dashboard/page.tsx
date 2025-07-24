@@ -9,6 +9,9 @@ import {
   AlertCircle,
   Upload,
   FolderIcon,
+  CreditCard,
+  RefreshCw,
+  Building2,
 } from "lucide-react";
 import { Card } from "@/components/ui/card";
 import { Progress } from "@/components/ui/progress";
@@ -18,6 +21,7 @@ import ActionButtons from "./action-buttons";
 import { useSubscription } from "../context/SubscriptionContext";
 import { useRouter } from "next/navigation";
 import SubscriptionStatus from "./subscription-status";
+import PlaidLink from "@/components/PlaidLink";
 
 export default function Dashboard() {
   const { user } = useUser();
@@ -25,8 +29,10 @@ export default function Dashboard() {
   const router = useRouter();
   const [showExpenseForm, setShowExpenseForm] = useState(false);
   const [showReceiptUpload, setShowReceiptUpload] = useState(false);
+  const [showBankAccounts, setShowBankAccounts] = useState(false);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [isUploading, setIsUploading] = useState(false);
+  const [isSyncingTransactions, setIsSyncingTransactions] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [expenseData, setExpenseData] = useState({
     amount: "",
@@ -45,10 +51,43 @@ export default function Dashboard() {
     category: string;
     description: string;
     date: string;
+    source?: "manual" | "bank" | "receipt"; // Add source tracking
+    transactionId?: string; // For bank transactions
+  }
+
+  // Add Plaid-related types
+  interface PlaidAccount {
+    account_id: string;
+    name: string;
+    type: string;
+    subtype: string | null;
+    balances: {
+      current: number | null;
+      available: number | null;
+      iso_currency_code: string | null;
+    };
+    institutionName?: string;
+  }
+
+  interface PlaidTransaction {
+    transaction_id: string;
+    account_id: string;
+    amount: number;
+    date: string;
+    name: string;
+    category: string[] | null;
+    merchant_name: string | null;
   }
 
   const [expenses, setExpenses] = useState<Expense[]>([]);
+  const [connectedAccounts, setConnectedAccounts] = useState<PlaidAccount[]>(
+    []
+  );
+  const [bankTransactions, setBankTransactions] = useState<PlaidTransaction[]>(
+    []
+  );
   const [isLoading, setIsLoading] = useState(true);
+  const [lastSyncTime, setLastSyncTime] = useState<Date | null>(null);
 
   // New notification state
   const [notification, setNotification] = useState({
@@ -91,29 +130,37 @@ export default function Dashboard() {
     }
   }, [user, isSubscriptionValid, router]);
 
-  // Fetch expenses when component mounts or user changes
+  // Fetch expenses and connected accounts when component mounts
   useEffect(() => {
-    const fetchExpenses = async () => {
+    const fetchData = async () => {
       if (!user) return;
 
       setIsLoading(true);
       try {
         const numericUserId = generateNumericId(user.id);
-        const response = await fetch(
+
+        // Fetch manual expenses
+        const expensesResponse = await fetch(
           `${process.env.NEXT_PUBLIC_API_URL}/api/Expenses?userId=${numericUserId}`
         );
 
-        if (!response.ok) {
+        if (!expensesResponse.ok) {
           throw new Error("Failed to fetch expenses");
         }
 
-        const data = await response.json();
-        setExpenses(data);
+        const expensesData = await expensesResponse.json();
+        setExpenses(expensesData);
+
+        // Fetch connected bank accounts
+        await fetchConnectedAccounts(numericUserId.toString());
+
+        // Fetch bank transactions
+        await fetchBankTransactions(numericUserId.toString());
       } catch (error) {
-        console.error("Error fetching expenses:", error);
+        console.error("Error fetching data:", error);
         setNotification({
           show: true,
-          message: "Failed to load expenses",
+          message: "Failed to load data",
           type: "error",
         });
       } finally {
@@ -121,16 +168,96 @@ export default function Dashboard() {
       }
     };
 
-    fetchExpenses();
+    fetchData();
   }, [user]);
 
-  // Calculate monthly expenses
+  // Fetch connected bank accounts
+  const fetchConnectedAccounts = async (userId: string) => {
+    try {
+      const response = await fetch(`/api/accounts?userId=${userId}`);
+      if (response.ok) {
+        const data = await response.json();
+        setConnectedAccounts(data.accounts || []);
+      }
+    } catch (error) {
+      console.error("Error fetching connected accounts:", error);
+    }
+  };
+
+  // Fetch bank transactions
+  const fetchBankTransactions = async (userId: string) => {
+    try {
+      const response = await fetch(`/api/transactions?userId=${userId}`);
+      if (response.ok) {
+        const data = await response.json();
+        setBankTransactions(data.transactions || []);
+        if (data.transactions?.length > 0) {
+          setLastSyncTime(new Date());
+        }
+      }
+    } catch (error) {
+      console.error("Error fetching bank transactions:", error);
+    }
+  };
+
+  // Handle successful Plaid connection
+  const handlePlaidSuccess = async () => {
+    setNotification({
+      show: true,
+      message: "Bank account connected successfully! Syncing transactions...",
+      type: "success",
+    });
+
+    if (user) {
+      const numericUserId = generateNumericId(user.id);
+      await fetchConnectedAccounts(numericUserId.toString());
+      await fetchBankTransactions(numericUserId.toString());
+    }
+  };
+
+  // Sync transactions manually
+  const handleSyncTransactions = async () => {
+    if (!user) return;
+
+    setIsSyncingTransactions(true);
+    try {
+      const numericUserId = generateNumericId(user.id);
+      await fetchBankTransactions(numericUserId.toString());
+
+      setNotification({
+        show: true,
+        message: "Transactions synced successfully!",
+        type: "success",
+      });
+    } catch (error) {
+      console.error("Error syncing transactions:", error);
+      setNotification({
+        show: true,
+        message: "Failed to sync transactions",
+        type: "error",
+      });
+    } finally {
+      setIsSyncingTransactions(false);
+    }
+  };
+
+  // Calculate total balance from connected accounts
+  const calculateTotalBalance = () => {
+    return connectedAccounts.reduce((total, account) => {
+      const balance = account.balances.current || 0;
+      // Add for assets (checking, savings), subtract for liabilities (credit cards)
+      return account.type === "credit" ? total - balance : total + balance;
+    }, 0);
+  };
+
+  // Calculate monthly expenses (including bank transactions)
   const calculateMonthlyExpenses = () => {
     const currentDate = new Date();
     const currentMonth = currentDate.getMonth();
     const currentYear = currentDate.getFullYear();
 
-    return expenses
+    // Manual expenses
+    const manualExpenses = expenses
       .filter((expense) => {
         const expenseDate = new Date(expense.date);
         return (
@@ -139,31 +266,81 @@ export default function Dashboard() {
         );
       })
       .reduce((total, expense) => total + expense.amount, 0);
+
+    // Bank transaction expenses (positive amounts are debits/expenses in Plaid)
+    const bankExpenses = bankTransactions
+      .filter((transaction) => {
+        const transactionDate = new Date(transaction.date);
+        return (
+          transaction.amount > 0 && // Positive amount = expense
+          transactionDate.getMonth() === currentMonth &&
+          transactionDate.getFullYear() === currentYear
+        );
+      })
+      .reduce((total, transaction) => total + transaction.amount, 0);
+
+    return manualExpenses + bankExpenses;
   };
 
-  // Get recent transactions (last 5)
+  // Get recent transactions (combined manual and bank)
   const getRecentTransactions = () => {
-    return [...expenses]
+    const allTransactions = [
+      ...expenses.map((expense) => ({
+        id: expense.id.toString(),
+        amount: expense.amount,
+        category: expense.category,
+        description: expense.description,
+        date: expense.date,
+        source: expense.source || "manual",
+        type: "expense",
+      })),
+      ...bankTransactions.map((transaction) => ({
+        id: transaction.transaction_id,
+        amount: Math.abs(transaction.amount),
+        category: transaction.category?.[0] || "Other",
+        description: transaction.name,
+        date: transaction.date,
+        source: "bank",
+        type: transaction.amount > 0 ? "expense" : "income",
+      })),
+    ];
+
+    return allTransactions
       .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
-      .slice(0, 5);
+      .slice(0, 8);
   };
 
-  // Calculate budget overview
+  // Calculate budget overview (including bank transactions)
   const calculateBudgetOverview = () => {
     const currentDate = new Date();
     const currentMonth = currentDate.getMonth();
     const currentYear = currentDate.getFullYear();
 
-    const monthlyExpenses = expenses.filter((expense) => {
-      const expenseDate = new Date(expense.date);
-      return (
-        expenseDate.getMonth() === currentMonth &&
-        expenseDate.getFullYear() === currentYear
-      );
-    });
+    const allExpenses = [
+      ...expenses.filter((expense) => {
+        const expenseDate = new Date(expense.date);
+        return (
+          expenseDate.getMonth() === currentMonth &&
+          expenseDate.getFullYear() === currentYear
+        );
+      }),
+      ...bankTransactions
+        .filter((transaction) => {
+          const transactionDate = new Date(transaction.date);
+          return (
+            transaction.amount > 0 && // Only expenses
+            transactionDate.getMonth() === currentMonth &&
+            transactionDate.getFullYear() === currentYear
+          );
+        })
+        .map((transaction) => ({
+          category: transaction.category?.[0] || "Other",
+          amount: transaction.amount,
+        })),
+    ];
 
     // Group expenses by category
-    const categoryTotals = monthlyExpenses.reduce((acc, expense) => {
+    const categoryTotals = allExpenses.reduce((acc, expense) => {
       acc[expense.category] = (acc[expense.category] || 0) + expense.amount;
       return acc;
     }, {} as Record<string, number>);
@@ -172,9 +349,8 @@ export default function Dashboard() {
     return Object.entries(categoryTotals).map(([category, amount]) => ({
       category,
       amount,
-      // Using a default budget of amount * 1.5 for demonstration
-      budget: amount * 1.5,
-      percentage: (amount / (amount * 1.5)) * 100,
+      budget: amount * 1.5, // Default budget
+      percentage: Math.min((amount / (amount * 1.5)) * 100, 100),
     }));
   };
 
@@ -344,6 +520,7 @@ export default function Dashboard() {
       category: expenseData.category,
       description: expenseData.description,
       date: expenseData.date,
+      source: receiptSource ? "receipt" : "manual",
     };
 
     try {
@@ -490,6 +667,100 @@ export default function Dashboard() {
         <SubscriptionStatus />
       </div>
 
+      {/* Bank Connection Section */}
+      <div className='mb-8'>
+        <Card className='p-6 dark:bg-gray-800 dark:border-gray-700'>
+          <div className='flex items-center justify-between mb-4'>
+            <div className='flex items-center'>
+              <CreditCard className='w-6 h-6 text-blue-600 dark:text-blue-400 mr-3' />
+              <div>
+                <h3 className='text-lg font-semibold text-gray-900 dark:text-gray-100'>
+                  Bank Accounts
+                </h3>
+                <p className='text-sm text-gray-500 dark:text-gray-400'>
+                  {connectedAccounts.length > 0
+                    ? `${connectedAccounts.length} account(s) connected`
+                    : "Connect your bank accounts to automatically track transactions"}
+                </p>
+              </div>
+            </div>
+            <div className='flex items-center space-x-3'>
+              {connectedAccounts.length > 0 && (
+                <>
+                  <Button
+                    onClick={handleSyncTransactions}
+                    disabled={isSyncingTransactions}
+                    variant='outline'
+                    size='sm'
+                    className='flex items-center'>
+                    <RefreshCw
+                      className={`w-4 h-4 mr-2 ${
+                        isSyncingTransactions ? "animate-spin" : ""
+                      }`}
+                    />
+                    {isSyncingTransactions ? "Syncing..." : "Sync"}
+                  </Button>
+                  <Button
+                    onClick={() => setShowBankAccounts(!showBankAccounts)}
+                    variant='outline'
+                    size='sm'>
+                    {showBankAccounts ? "Hide" : "View"} Accounts
+                  </Button>
+                </>
+              )}
+              {user && (
+                <PlaidLink
+                  userId={generateNumericId(user.id).toString()}
+                  onSuccess={handlePlaidSuccess}
+                  className='text-sm'
+                />
+              )}
+            </div>
+          </div>
+
+          {/* Connected Accounts List */}
+          {showBankAccounts && connectedAccounts.length > 0 && (
+            <div className='space-y-3 mt-4 border-t dark:border-gray-600 pt-4'>
+              {connectedAccounts.map((account) => (
+                <div
+                  key={account.account_id}
+                  className='flex items-center justify-between p-3 bg-gray-50 dark:bg-gray-700 rounded-lg'>
+                  <div className='flex items-center'>
+                    <Building2 className='w-5 h-5 text-gray-400 mr-3' />
+                    <div>
+                      <p className='font-medium text-gray-900 dark:text-gray-100'>
+                        {account.name}
+                      </p>
+                      <p className='text-sm text-gray-500 dark:text-gray-400'>
+                        {account.institutionName} • {account.type} •{" "}
+                        {account.subtype}
+                      </p>
+                    </div>
+                  </div>
+                  <div className='text-right'>
+                    <p className='font-semibold text-gray-900 dark:text-gray-100'>
+                      ${account.balances.current?.toFixed(2) || "0.00"}
+                    </p>
+                    {account.balances.available &&
+                      account.balances.available !==
+                        account.balances.current && (
+                        <p className='text-sm text-gray-500 dark:text-gray-400'>
+                          Available: ${account.balances.available.toFixed(2)}
+                        </p>
+                      )}
+                  </div>
+                </div>
+              ))}
+              {lastSyncTime && (
+                <p className='text-xs text-gray-500 dark:text-gray-400 text-center'>
+                  Last synced: {lastSyncTime.toLocaleString()}
+                </p>
+              )}
+            </div>
+          )}
+        </Card>
+      </div>
+
       {/* Stats Cards */}
       <div className='grid grid-cols-1 md:grid-cols-3 gap-6 mb-8'>
         <Card className='p-6 dark:bg-gray-800 dark:border-gray-700'>
@@ -497,8 +768,12 @@ export default function Dashboard() {
             Total Balance
           </h3>
           <div className='flex items-baseline'>
-            <span className='text-3xl font-bold dark:text-white'>$0.00</span>
-            <span className='ml-2 text-sm text-green-500'>↑ 0.0%</span>
+            <span className='text-3xl font-bold dark:text-white'>
+              ${calculateTotalBalance().toFixed(2)}
+            </span>
+            <span className='ml-2 text-sm text-green-500'>
+              {connectedAccounts.length > 0 ? "↑ Live" : "↑ 0.0%"}
+            </span>
           </div>
         </Card>
         <Card className='p-6 dark:bg-gray-800 dark:border-gray-700'>
@@ -506,7 +781,21 @@ export default function Dashboard() {
             Monthly Income
           </h3>
           <div className='flex items-baseline'>
-            <span className='text-3xl font-bold dark:text-white'>$0.00</span>
+            <span className='text-3xl font-bold dark:text-white'>
+              $
+              {bankTransactions
+                .filter((t) => {
+                  const date = new Date(t.date);
+                  const now = new Date();
+                  return (
+                    t.amount < 0 &&
+                    date.getMonth() === now.getMonth() &&
+                    date.getFullYear() === now.getFullYear()
+                  );
+                })
+                .reduce((sum, t) => sum + Math.abs(t.amount), 0)
+                .toFixed(2)}
+            </span>
             <span className='ml-2 text-sm text-green-500'>↑ 0.0%</span>
           </div>
         </Card>
@@ -559,23 +848,68 @@ export default function Dashboard() {
                 key={transaction.id}
                 className='flex items-center justify-between'>
                 <div className='flex items-center'>
-                  <div className='bg-blue-100 dark:bg-blue-900 p-2 rounded-lg'>
-                    <FolderIcon className='h-6 w-6 text-blue-600 dark:text-blue-400' />
+                  <div
+                    className={`p-2 rounded-lg ${
+                      transaction.source === "bank"
+                        ? "bg-green-100 dark:bg-green-900"
+                        : transaction.source === "receipt"
+                        ? "bg-purple-100 dark:bg-purple-900"
+                        : "bg-blue-100 dark:bg-blue-900"
+                    }`}>
+                    {transaction.source === "bank" ? (
+                      <CreditCard className='h-5 w-5 text-green-600 dark:text-green-400' />
+                    ) : transaction.source === "receipt" ? (
+                      <Upload className='h-5 w-5 text-purple-600 dark:text-purple-400' />
+                    ) : (
+                      <FolderIcon className='h-5 w-5 text-blue-600 dark:text-blue-400' />
+                    )}
                   </div>
                   <div className='ml-4'>
-                    <p className='text-gray-900 dark:text-gray-100'>
-                      {transaction.category}
-                    </p>
+                    <div className='flex items-center'>
+                      <p className='text-gray-900 dark:text-gray-100'>
+                        {transaction.category}
+                      </p>
+                      <span
+                        className={`ml-2 text-xs px-2 py-1 rounded-full ${
+                          transaction.source === "bank"
+                            ? "bg-green-100 text-green-800 dark:bg-green-800 dark:text-green-100"
+                            : transaction.source === "receipt"
+                            ? "bg-purple-100 text-purple-800 dark:bg-purple-800 dark:text-purple-100"
+                            : "bg-blue-100 text-blue-800 dark:bg-blue-800 dark:text-blue-100"
+                        }`}>
+                        {transaction.source}
+                      </span>
+                    </div>
                     <p className='text-sm text-gray-500 dark:text-gray-400'>
                       {new Date(transaction.date).toLocaleDateString()}
                     </p>
+                    <p className='text-sm text-gray-600 dark:text-gray-300 truncate max-w-xs'>
+                      {transaction.description}
+                    </p>
                   </div>
                 </div>
-                <span className='text-red-500 dark:text-red-400'>
-                  -${transaction.amount.toFixed(2)}
-                </span>
+                <div className='text-right'>
+                  <span
+                    className={`font-semibold ${
+                      transaction.type === "expense"
+                        ? "text-red-500 dark:text-red-400"
+                        : "text-green-500 dark:text-green-400"
+                    }`}>
+                    {transaction.type === "expense" ? "-" : "+"}$
+                    {transaction.amount.toFixed(2)}
+                  </span>
+                </div>
               </div>
             ))}
+            {getRecentTransactions().length === 0 && (
+              <div className='text-center text-gray-500 dark:text-gray-400 py-8'>
+                <FolderIcon className='w-12 h-12 mx-auto mb-3 opacity-50' />
+                <p>No transactions yet</p>
+                <p className='text-sm'>
+                  Connect a bank account or add an expense to get started
+                </p>
+              </div>
+            )}
           </div>
         </Card>
       </div>
@@ -700,11 +1034,7 @@ export default function Dashboard() {
           <div className='bg-white dark:bg-gray-800 p-6 rounded-lg shadow-lg z-10 w-full max-w-md'>
             {isUploading ? (
               <div className='flex flex-col items-center justify-center py-8'>
-                <iframe
-                  src='Animation - 1741399814223.gif'
-                  width='200'
-                  height='200'
-                  className='mb-4'></iframe>
+                <div className='w-16 h-16 border-4 border-blue-200 border-t-blue-600 rounded-full animate-spin mb-4'></div>
                 <p className='text-lg font-medium text-gray-700 dark:text-gray-300'>
                   Processing receipt...
                 </p>
