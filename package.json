@@ -61,7 +61,7 @@
     "jspdf-autotable": "^5.0.2",
     "lucide-react": "^0.446.0",
     "motion": "^12.6.3",
-    "next": "^15.1.7",
+    "next": "15.1.11",
     "next-themes": "^0.3.0",
     "plaid": "^37.0.0",
     "postcss": "^8.5.3",
